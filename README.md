@@ -9,7 +9,7 @@ Stream and download Telegram files from your browser.<br>
 The Cloudflare Worker, deployment workflow, and Python source.
 
 <p>
-  <a href="CHANGELOG.md"><img alt="Python release v2.0.40" src="https://img.shields.io/badge/Release-v2.0.40-D6AD60?style=for-the-badge"></a>
+  <a href="CHANGELOG.md"><img alt="Python release v2.0.42" src="https://img.shields.io/badge/Release-v2.0.42-D6AD60?style=for-the-badge"></a>
   <img alt="Python 3.11 or later" src="https://img.shields.io/badge/Python-3.11%2B-3776AB?style=for-the-badge&logo=python&logoColor=white">
   <img alt="MongoDB storage" src="https://img.shields.io/badge/Storage-MongoDB-47A248?style=for-the-badge&logo=mongodb&logoColor=white">
   <br>
@@ -73,7 +73,7 @@ Open the home page to see active media links, HTTP connections, bytes sent, down
 
 ### 💾 Keep your file records
 
-Back up or restore file records and manage saved titles and durations. The origin can cache opening and ending media chunks on disk and use extra bot tokens for parallel retrieval.
+Back up or restore file records, access grants, and the File To Link topic. Manage saved titles and durations separately. The origin can cache opening and ending media chunks on disk and use extra bot tokens for parallel retrieval.
 
 ---
 
@@ -114,13 +114,19 @@ The bot starts with access for `OWNER_ID`. The owner can grant access with `/aut
 
 ### Open live stats
 
-Send `/stats` as the owner to see transfers, worker health, uptime, and host storage. The bot checks live metrics every five seconds and samples host resources and upload totals every 30 seconds. A new request deletes the previous dashboard before posting in the new chat or topic. The bot resumes the saved dashboard after an origin restart. In groups with bot privacy enabled, address the command to the bot as `/stats@YourBotUsername`.
+Send `/stats` as the owner to see transfers, worker health, uptime, and host storage. The bot checks live metrics every five seconds and samples host resources and upload totals every 30 seconds. A new request deletes the previous dashboard when Telegram permits it. If deletion is denied, the bot tries to mark the old message closed. If the old message is unreachable or Telegram permanently denies both actions, the old message may remain visible and only the replacement receives updates. The bot resumes the saved dashboard after an origin restart. In groups with bot privacy enabled, address the command to the bot as `/stats@YourBotUsername`.
 
 ### Check your bot workers
 
 `/workers` asks each connected bot to post a silent test message to `TELEGRAM_CHANNEL_ID`. The private result reports failures, including permission errors, offline workers, and timeouts. Supply a channel ID to check a different channel already used for GateStream storage.
 
-Other owner tools include `/log`, `/sync_duration`, `/set_title`, `/revoke`, `/clean`, `/backup`, `/restore`, `/purge`, and `/restart`.
+Other owner tools include `/log`, `/sync_duration`, `/set_title`, `/revoke`, `/clean`, `/purge`, and `/restart`.
+
+### Back up and restore
+
+In the bot’s private chat, use `/backup` to export file records, access grants, and the saved File To Link topic. Reply to the backup with `/restore` to merge it into the current database. Restore checks the complete archive before applying batches and replaces records with matching IDs. If a database interruption stops a restore, retry the same backup to complete it.
+
+The export uses Extended JSON to preserve BSON values and accepts older GateStream backups. Backup files are limited to 64 MiB on disk and 128 MiB after decompression. A full database backup is needed for analytics and for data outside the exported collections.
 
 ---
 
@@ -187,6 +193,8 @@ See the [Cloudflare setup guide](CLOUDFLARE.md) for deployment details and range
 
 Anyone holding a valid media URL can open it. Telegram access grants control who can use the bot.
 
+Download routes accept one closed, open-ended, or suffix byte range. Unsatisfiable ranges return `416` with the file size. Run the [three-hop smoke test](SERV00.md#compare-all-three-download-paths) to check real media delivery.
+
 <details>
 <summary>How the dashboard counts downloads</summary>
 
@@ -204,7 +212,7 @@ Cumulative totals use the MongoDB `analytics.transfer_activity` document, checkp
 
 ## 📦 Upgrade an Existing Deployment
 
-1. Back up file records with `/backup`. Use a full MongoDB backup for analytics and other database state.
+1. Export records and access settings with `/backup`. Use a full MongoDB backup for analytics and other database state.
 2. Stop the bot gracefully and extract the correct package into a clean project directory. Bring over your existing configuration, Telegram session files, and any media cache you want to reuse. Install the packaged requirements before starting.
 3. Keep your MongoDB URI and names, bot tokens, owner ID, Worker name, and public `BASE_URL` for existing links and settings. This release uses the existing database schema, file codes, session names, and browser resume keys.
 4. Check `/health`, try an existing file link, generate a new link, then verify playback and seeking.
