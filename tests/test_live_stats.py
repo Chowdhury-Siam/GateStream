@@ -5,7 +5,10 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from hydrogram import enums, raw
-from hydrogram.errors import FloodWait, MessageDeleteForbidden, MessageIdInvalid
+from hydrogram.errors import (
+    FloodWait, MessageDeleteForbidden, MessageEditTimeExpired, MessageIdInvalid, PeerIdInvalid,
+)
+from hydrogram.errors.exceptions.not_acceptable_406 import ChannelPrivate
 from hydrogram.types import Chat, Message, User
 
 with patch.dict(os.environ, {
@@ -25,7 +28,8 @@ class LiveStatsTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.dashboard = live_stats.LiveStats()
         self.tracker = TransferActivity()
-        self.settings = SimpleNamespace(find_one=AsyncMock(return_value=None), update_one=AsyncMock())
+        self.settings = SimpleNamespace(find_one=AsyncMock(return_value=None), update_one=AsyncMock(),
+                                        delete_one=AsyncMock())
         self.client = SimpleNamespace(
             me=SimpleNamespace(id=12345, username='TestGateStreamBot'),
             delete_messages=AsyncMock(),
@@ -125,10 +129,10 @@ class LiveStatsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('<b>100.0 B</b> sent', edit.args[2])
         request.reply.assert_awaited_once()
 
-    async def test_failed_deletion_leaves_the_previous_dashboard_live(self):
+    async def test_transient_deletion_failure_leaves_the_previous_dashboard_live(self):
         await self.dashboard.show(self.client, self.request(12345, 10))
         previous_task = self.dashboard.task
-        self.client.delete_messages.side_effect = MessageDeleteForbidden()
+        self.client.delete_messages.side_effect = TimeoutError()
         request = self.request(-1000000000042, 20)
         await self.dashboard.show(self.client, request)
 
@@ -136,6 +140,102 @@ class LiveStatsTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(previous_task.done())
         self.assertEqual(self.dashboard.current, (12345, 10))
         self.assertIn('Could not replace', request.reply.await_args.args[0])
+        self.settings.delete_one.assert_not_awaited()
+
+    async def test_delete_denial_closes_the_old_message_before_replacing_it(self):
+        await self.dashboard.show(self.client, self.request(12345, 10))
+        previous_task = self.dashboard.task
+        self.client.delete_messages.side_effect = MessageDeleteForbidden()
+        request = self.request(-1000000000042, 20)
+
+        async def send_new(*args, **kwargs):
+            self.client.edit_message_text.assert_awaited_once_with(
+                12345, 10, live_stats.RETIRED_TEXT, parse_mode=enums.ParseMode.DISABLED,
+            )
+            self.assertTrue(previous_task.done())
+            return SimpleNamespace(id=20, chat=SimpleNamespace(id=-1000000000042))
+
+        request.reply.side_effect = send_new
+        await self.dashboard.show(self.client, request)
+        self.assertEqual(self.dashboard.current, (-1000000000042, 20))
+        self.settings.delete_one.assert_awaited_once_with({
+            '_id': 'live_stats:12345', 'chat_id': 12345, 'message_id': 10,
+        })
+
+    async def test_missing_peer_or_expired_dashboard_does_not_block_replacement(self):
+        for error in (PeerIdInvalid(), ChannelPrivate(), MessageDeleteForbidden()):
+            with self.subTest(error=type(error).__name__):
+                await self.stop_dashboard()
+                self.dashboard = live_stats.LiveStats()
+                self.settings.find_one.return_value = {'chat_id': -1000000000042, 'message_id': 20}
+                self.client.delete_messages.side_effect = error
+                self.client.edit_message_text.side_effect = MessageEditTimeExpired()
+                await self.dashboard.show(self.client, self.request(12345, 30))
+                self.assertEqual(self.dashboard.current, (12345, 30))
+
+    async def test_temporary_edit_failure_does_not_replace_the_dashboard(self):
+        await self.dashboard.show(self.client, self.request(12345, 10))
+        previous_task = self.dashboard.task
+        self.client.delete_messages.side_effect = MessageDeleteForbidden()
+        self.client.edit_message_text.side_effect = FloodWait(19)
+        request = self.request(-1000000000042, 20)
+        await self.dashboard.show(self.client, request)
+        self.assertIs(self.dashboard.task, previous_task)
+        self.assertFalse(previous_task.done())
+        self.assertEqual(self.dashboard.current, (12345, 10))
+        self.assertIn('19s', request.reply.await_args.args[0])
+        self.settings.delete_one.assert_not_awaited()
+
+    async def test_refresh_cannot_overwrite_a_closed_dashboard_during_replacement(self):
+        refresh_started = asyncio.Event()
+        finish_refresh = asyncio.Event()
+        request_started = asyncio.Event()
+        edits = []
+
+        async def edit(chat_id, message_id, text, **kwargs):
+            if text != live_stats.RETIRED_TEXT:
+                refresh_started.set()
+                await finish_refresh.wait()
+            edits.append(text)
+
+        async def move():
+            request_started.set()
+            await self.dashboard.show(self.client, self.request(-1000000000042, 20))
+
+        self.client.edit_message_text.side_effect = edit
+        self.client.delete_messages.side_effect = MessageDeleteForbidden()
+        with patch.object(live_stats, 'REFRESH_SECONDS', 0.01):
+            await self.dashboard.show(self.client, self.request(12345, 10))
+            self.tracker.start('media', 200, 'file')
+            async with asyncio.timeout(1):
+                await refresh_started.wait()
+                async with asyncio.TaskGroup() as tasks:
+                    tasks.create_task(move())
+                    await request_started.wait()
+                    self.client.delete_messages.assert_not_awaited()
+                    finish_refresh.set()
+
+        self.assertEqual(len(edits), 2)
+        self.assertEqual(edits[-1], live_stats.RETIRED_TEXT)
+
+    async def test_failed_replacement_send_does_not_leave_a_saved_closed_dashboard(self):
+        await self.dashboard.show(self.client, self.request(12345, 10))
+        self.client.delete_messages.side_effect = MessageDeleteForbidden()
+        request = self.request(-1000000000042, 20)
+        request.reply.side_effect = OSError('Telegram disconnected')
+        with self.assertRaises(OSError):
+            await self.dashboard.show(self.client, request)
+        self.settings.delete_one.assert_awaited_once()
+        self.assertIsNone(self.dashboard.current)
+        self.assertIsNone(self.dashboard.task)
+
+    async def test_invalid_saved_location_is_ignored(self):
+        self.settings.find_one.return_value = {'chat_id': -1000000000042}
+        await self.dashboard.restore(self.client)
+        self.assertIsNone(self.dashboard.task)
+        await self.dashboard.show(self.client, self.request(12345, 30))
+        self.client.delete_messages.assert_not_awaited()
+        self.assertEqual(self.dashboard.current, (12345, 30))
 
     async def test_restart_resumes_saved_message_and_handles_a_manual_deletion(self):
         self.settings.find_one.return_value = {'chat_id': -1000000000042, 'message_id': 20}
