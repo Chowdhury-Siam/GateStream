@@ -1,6 +1,6 @@
 # GateStream on Serv00 / FreeBSD
 
-GateStream v2.0.40 supports Python 3.11+ with a single asyncio HTTP/Telegram
+GateStream v2.0.42 supports Python 3.11+ with a single asyncio HTTP/Telegram
 process. No root access, Docker, systemd, Bash, Linux `/proc`, or Linux allocator
 is required. The commands below describe Serv00; account limits and allowed
 long-running processes are determined by your current hosting plan.
@@ -153,7 +153,7 @@ python -m bot
 In a POSIX `sh` session replace `source` with `.`. Logs show the application
 version, OS/Python version, bind address/port, media cache limit, MongoDB ping result and
 connected/configured client counts. `HTTP server ready` appears only after the
-listener and ASGI startup succeed. Test from another SSH session:
+listener and ASGI startup succeed. The origin and primary bot are available while auxiliary workers join in batches of two. Logs time MongoDB, primary bot, HTTP readiness, and the worker pool separately. Test from another SSH session:
 
 ```sh
 curl -f http://127.0.0.1:YOUR_PORT/health
@@ -195,6 +195,19 @@ Serv00's private loopback address. Preserve forwarding of `Range`, `If-Range`,
 your existing Worker. Check `/health`, a small single-file download and resuming it
 through the public domain. This GitHub package includes the Worker in `cloudflare/` and its deployment
 workflow in `.github/workflows/`. See [CLOUDFLARE.md](CLOUDFLARE.md) for deployment.
+
+### Compare all three download paths
+
+From Serv00, run this with the loopback port, public origin, and Worker URL for your deployment.
+
+```sh
+python3 scripts/smoke_test.py \
+  --local http://127.0.0.1:YOUR_PORT \
+  --origin https://YOUR_ORIGIN_HOST \
+  --worker https://YOUR_WORKER_HOST
+```
+
+When prompted, enter the file code from a known test file’s download link. Choose a file larger than 30 MiB for the default 8 MiB ranges or pass `--range-mib 1` for a smaller sample. The check verifies `/health`, file size, and the same head and suffix bytes at each endpoint. It then measures disjoint middle ranges and reports time to first byte, total time, MiB/s, and the returned Cloudflare cache status when present. Use `--trials 3` with a larger file for repeated measurements. The script avoids the origin’s head and tail cache for timed ranges, but upstream or operating-system caches can still affect the result. The script uses direct connections and keeps the file code out of its output.
 
 ## 7. Persistent operation and recovery
 
