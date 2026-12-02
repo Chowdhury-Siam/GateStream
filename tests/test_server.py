@@ -41,6 +41,31 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status_code, 200)
             self.assertEqual(await response.get_data(as_text=True), 'OK')
 
+    async def test_byte_range_suffix_bounds_and_full_header_validation(self):
+        doc = dict(file_name='file.mp4', file_size=10, mime_type='video/mp4', channel_id=1, message_id=2)
+        cases = (
+            ('bytes=-4', 206, 'bytes 6-9/10', b'6789'),
+            ('bytes=-999', 206, 'bytes 0-9/10', b'0123456789'),
+            ('bytes=7-', 206, 'bytes 7-9/10', b'789'),
+            ('bytes=8-999', 206, 'bytes 8-9/10', b'89'),
+            ('bytes=1-3junk', 400, None, None),
+            ('bytes=1-3,5-6', 400, None, None),
+            ('bytes=-', 400, None, None),
+            ('bytes=-0', 416, 'bytes */10', None),
+            ('bytes=10-', 416, 'bytes */10', None),
+            ('bytes=' + '9' * 5000 + '-', 416, 'bytes */10', None),
+        )
+        with patch.multiple(main, get_file=AsyncMock(return_value=doc),
+                            get_cached_chunk=AsyncMock(return_value=b'0123456789')):
+            client = instance.test_client()
+            for header, status, content_range, body in cases:
+                with self.subTest(header=header[:30]):
+                    response = await client.get('/dl/file', headers={'Range': header})
+                    self.assertEqual(response.status_code, status)
+                    self.assertEqual(response.headers.get('Content-Range'), content_range)
+                    if body is not None:
+                        self.assertEqual(await response.get_data(), body)
+
     async def test_player_uses_space_host(self):
         doc = {'file_name': 'Test video.mp4', 'file_size': 1024}
         with patch.object(main, 'get_file', AsyncMock(return_value=doc)):
