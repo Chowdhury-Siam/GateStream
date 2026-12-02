@@ -1,3 +1,21 @@
+# v2.0.42 validation
+
+All 126 Python tests passed on Linux. Coverage includes suffix and malformed ranges,
+HTTP readiness during auxiliary startup, BSON and legacy backup round-trips, corrupt
+archive rejection before writes, and disjoint benchmark ranges over three local HTTP endpoints.
+The backup checks also passed using the pure-Python JSON parser. Live Serv00 and
+Cloudflare throughput was not measured for this release.
+
+All seven Cloudflare Worker tests passed locally.
+
+# v2.0.41 validation
+
+All 118 Python tests passed locally. Live stats tests cover inaccessible chats,
+invalid saved locations, denied deletion, expired edits, temporary Telegram errors,
+and replacing a dashboard during a live refresh. The tests mock Telegram and MongoDB.
+
+All seven Cloudflare Worker tests passed locally.
+
 # v2.0.40 validation
 
 All 112 Python tests passed locally. Live stats coverage includes topic routing,
