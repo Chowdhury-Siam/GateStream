@@ -6,6 +6,7 @@ import platform
 import signal
 import socket
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 from bot import version
@@ -58,11 +59,13 @@ async def keep_alive_heartbeat():
 
 
 async def main():
+    started = time.monotonic()
     validate_config()
     from bot import clients
     from bot.database import db
     from bot.server import server
     from bot.modules.activity_store import activity_store
+    from bot.modules.bot_menu import register_commands
     from bot.modules.live_stats import live_stats
     from bot.modules.memory import monitor_memory
 
@@ -100,6 +103,10 @@ async def main():
         if stop.is_set():
             return False
         logger.info('HTTP server ready at %s:%d.', Server.BIND_ADDRESS, Server.PORT)
+        logger.info('HTTP startup completed in %.1fs.', time.monotonic() - started)
+        lifecycle.spawn(clients.start_auxiliary_clients())
+        lifecycle.spawn(db.create_indexes())
+        lifecycle.spawn(register_commands(clients.TelegramBot))
         lifecycle.spawn(monitor_memory(stop))
         lifecycle.spawn(keep_alive_heartbeat())
         lifecycle.spawn(clients.notify_restart())
