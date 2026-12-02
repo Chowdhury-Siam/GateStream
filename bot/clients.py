@@ -34,6 +34,7 @@ install_forum_parser(TelegramBot)
 # Multi-Client Worker Pool (Used for fast parallel chunk downloading and streaming)
 worker_clients: list[Client] = []
 _worker_cycler = None
+WORKER_START_BATCH = 2
 
 LAST_HEARTBEAT_TIME = 0.0
 HEARTBEAT_PINGS_COUNT = 0
@@ -99,7 +100,8 @@ def get_worker_client() -> Client:
 
 
 async def start_all_clients():
-    # Connect MongoDB
+    """Connect the database and primary bot before starting HTTP."""
+    started = time.monotonic()
     try:
         db.connect()
         async with asyncio.timeout(15):
@@ -107,37 +109,43 @@ async def start_all_clients():
     except Exception as error:
         logger.error('MongoDB connection failed (%s).', type(error).__name__)
         raise
-    logger.info('MongoDB connection verified.')
+    logger.info('MongoDB connection verified in %.1fs.', time.monotonic() - started)
     
     # Start Main Bot
     logger.info("Starting Main Telegram Bot...")
+    started = time.monotonic()
     await TelegramBot.start()
+    logger.info('Primary Telegram bot connected in %.1fs.', time.monotonic() - started)
     if TelegramBot.me and TelegramBot.me.username:
         Telegram.BOT_USERNAME = TelegramBot.me.username
         logger.info("Auto-detected Telegram Bot username: @%s", Telegram.BOT_USERNAME)
-    await db.create_indexes()
-    from bot.modules.bot_menu import register_commands
-    await register_commands(TelegramBot)
-
-    # A failed worker stays configured for /workers, but is not retried by the heartbeat.
-    # Start Worker Clients
     init_worker_clients()
-    logger.info("Starting Worker Clients pool (%d total)...", len(worker_clients))
-    for idx, client in enumerate(worker_clients):
-        if client == TelegramBot:
-            continue
+
+
+async def start_auxiliary_clients():
+    started = time.monotonic()
+
+    async def start_worker(index, client):
         try:
             async with asyncio.timeout(30):
                 await client.start()
             bot_username = getattr(client.me, 'username', 'N/A')
-            logger.info("Worker client #%d (@%s) started successfully.", idx, bot_username)
+            logger.info("Worker client #%d (@%s) started successfully.", index, bot_username)
         except Exception as error:
-            logger.warning('Worker #%d could not start (%s).', idx, type(error).__name__)
+            logger.warning('Worker #%d could not start (%s).', index, type(error).__name__)
             await close_client(client)
             if isinstance(error, (AccessTokenInvalid, AccessTokenExpired)):
-                logger.warning('Worker #%d authentication failed. Check its configured token.', idx)
-    connected = sum(bool(client.is_connected and client.me) for client in worker_clients)
-    logger.info('Worker clients connected: %d/%d (including primary).', connected, len(worker_clients))
+                logger.warning('Worker #%d authentication failed. Check its configured token.', index)
+
+    workers = list(enumerate(worker_clients[1:], start=1))
+    for offset in range(0, len(workers), WORKER_START_BATCH):
+        async with asyncio.TaskGroup() as batch:
+            for index, client in workers[offset:offset + WORKER_START_BATCH]:
+                batch.create_task(start_worker(index, client))
+    connected = sum(bool(client.is_connected and client.me and not getattr(client, '_gatestream_closed', False))
+                    for client in worker_clients)
+    logger.info('Worker clients connected: %d/%d (including primary) in %.1fs.',
+                connected, len(worker_clients), time.monotonic() - started)
 
 async def close_client(client, *, idempotent=True):
     if idempotent and getattr(client, '_gatestream_closed', False):
