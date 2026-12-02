@@ -6,7 +6,7 @@ from hydrogram.errors import FloodWait
 from quart import Blueprint, Response, request, render_template, jsonify
 from bot import version
 from math import ceil
-from re import match as re_match, fullmatch
+from re import fullmatch
 from .error import abort
 from bot.clients import get_worker_client, TelegramBot, mark_worker_cooldown, worker_clients
 from bot.config import Telegram, Server
@@ -80,6 +80,12 @@ def download_client():
     return hashlib.sha256(f'{address}|{request.headers.get("User-Agent", "")}'.encode()).digest()
 
 
+def _range_number(value, size):
+    # Offsets above the file size have the same effect. Avoid unbounded integer conversion.
+    digits = value.lstrip('0')
+    return size + 1 if len(digits) > len(str(size)) else int(digits or '0')
+
+
 @bp.route('/dl/<string:file_code>')
 async def transmit_file(file_code):
     # Lookup file record in MongoDB
@@ -119,15 +125,25 @@ async def transmit_file(file_code):
     end = file_size - 1
     chunk_size = 1024 * 1024  # 1 MB
 
-    if range_header:
-        range_match = re_match(r'bytes=(\d+)-(\d*)', range_header)
-        if range_match:
-            start = int(range_match.group(1))
-            end = min(int(range_match.group(2)), file_size - 1) if range_match.group(2) else file_size - 1
-            if start > end or start >= file_size:
-                abort(416, 'Requested range not satisfiable')
+    if range_header is not None:
+        match = fullmatch(r'(?i:bytes)=([0-9]*)-([0-9]*)', range_header.strip())
+        if match is None or not any(match.groups()):
+            abort(400, 'Expected a single byte range')
+        first, last = match.groups()
+        if first:
+            start = _range_number(first, file_size)
+            if last:
+                end = min(_range_number(last, file_size), end)
         else:
-            abort(400, 'Invalid Range header')
+            suffix = _range_number(last, file_size)
+            start = max(0, file_size - suffix)
+        if start > end:
+            return Response('Requested range not satisfiable', status=416, headers={
+                'Content-Range': f'bytes */{file_size}',
+                'Accept-Ranges': 'bytes',
+                'Access-Control-Allow-Origin': '*',
+                'Access-Control-Expose-Headers': 'Content-Range, Accept-Ranges, Content-Length',
+            })
 
     total_bytes_to_stream = end - start + 1
     content_length = total_bytes_to_stream
@@ -149,9 +165,9 @@ async def transmit_file(file_code):
         'Access-Control-Expose-Headers': 'Content-Range, Accept-Ranges, Content-Length',
         'X-Content-Type-Options': 'nosniff',
     }
-    if range_header:
+    if range_header is not None:
         headers['Content-Range'] = f'bytes {start}-{end}/{file_size}'
-    status_code = 206 if range_header else 200
+    status_code = 206 if range_header is not None else 200
 
     async def file_stream():
         bytes_streamed = 0
