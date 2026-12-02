@@ -53,6 +53,9 @@ class WorkerStartupTests(unittest.IsolatedAsyncioTestCase):
             try:
                 await clients.start_all_clients()
                 primary.start.assert_awaited_once()
+                bad.start.assert_not_awaited()
+                good.start.assert_not_awaited()
+                await clients.start_auxiliary_clients()
                 good.start.assert_awaited_once()
                 bad.executor.shutdown.assert_called_once()
                 # Even stale SDK connection flags cannot resurrect a closed worker.
@@ -65,6 +68,27 @@ class WorkerStartupTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 clients.worker_clients[:]=saved
                 clients._worker_cycler=None
+
+    async def test_auxiliary_startup_is_bounded_by_the_batch_size(self):
+        entered = asyncio.Queue()
+        release = asyncio.Event()
+
+        def worker(index):
+            async def start():
+                entered.put_nowait(index)
+                await release.wait()
+            return SimpleNamespace(me=None, is_connected=False, start=start)
+
+        with patch.object(clients, 'worker_clients', [clients.TelegramBot, *map(worker, range(5))]):
+            task = asyncio.create_task(clients.start_auxiliary_clients())
+            try:
+                async with asyncio.timeout(1):
+                    self.assertEqual({await entered.get(), await entered.get()}, {0, 1})
+                self.assertTrue(entered.empty())
+            finally:
+                release.set()
+                await task
+            self.assertEqual(entered.qsize(), 3)
 
     def test_disabled_workers_reuse_only_primary(self):
         saved=clients.worker_clients[:]
@@ -219,6 +243,14 @@ class RealHTTPShutdownTests(unittest.TestCase):
 from unittest.mock import AsyncMock, Mock
 import bot.clients as clients
 clients.start_all_clients=AsyncMock()
+import asyncio
+async def slow_auxiliary():
+    print('AUXILIARY_STARTED',flush=True)
+    try:
+        await asyncio.Event().wait()
+    finally:
+        print('AUXILIARY_CANCELLED',flush=True)
+clients.start_auxiliary_clients=slow_auxiliary
 clients.stop_all_clients=AsyncMock()
 clients.notify_restart=AsyncMock()
 from bot.database import db
@@ -269,6 +301,8 @@ raise SystemExit(result)
                     self.assertEqual(process.returncode,0,err)
                     self.assertIn('DATABASE_CLOSED',out)
                     self.assertIn('CLIENTS_STOPPED=1',out)
+                    self.assertIn('AUXILIARY_STARTED',out)
+                    self.assertIn('AUXILIARY_CANCELLED',out)
                     self.assertIn('HTTP server ready at 127.0.0.1:'+str(port),err)
                     self.assertNotIn('Traceback',err)
                     self.assertNotIn('cannot schedule new futures',err)
