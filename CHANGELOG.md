@@ -1,5 +1,17 @@
 # Changelog
 
+## v2.0.42
+
+- Support suffix ranges, validate complete Range headers, and report file size on `416`.
+- Start HTTP before auxiliary worker login and connect auxiliary workers in batches of two.
+- Add a three-hop download smoke test with byte verification and timed ranges.
+- Stream backups and batch validated restores while preserving BSON types, grants, and the File To Link topic.
+
+## v2.0.41
+
+- Recover `/stats` when its saved Telegram message is stale or can no longer be deleted.
+- Mark the old dashboard closed when Telegram permits edits and keep one live updater.
+
 ## v2.0.40
 
 - Redesign `/stats` with live Telegram panels for transfers, workers, and host storage.
