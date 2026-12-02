@@ -1,11 +1,16 @@
 from hydrogram import Client
-import io
 import asyncio
+from datetime import datetime, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from hydrogram import filters
 from hydrogram.errors import FloodWait
 from hydrogram.types import Message
 from bot.modules.decorators import verify_user, verify_admin
+from bot import logger
 from bot.config import PROJECT_ROOT
+from bot.database import db
+from bot.modules.backup import BackupError, MAX_ARCHIVE, export_backup, restore_backup
 from bot.modules.lifecycle import request_restart
 
 @Client.on_message(filters.command(['restart', 'reboot']) & filters.private)
@@ -311,182 +316,70 @@ async def revoke_command(_, msg: Message):
         quote=True
     )
 
+_backup_lock = asyncio.Lock()
+
+
 @Client.on_message(filters.command(['backup', 'db_dump', 'dump_db']) & filters.private)
 @verify_user
 @verify_admin
 async def backup_database_command(client, msg: Message):
-    """Creates a compressed full JSON backup of the MongoDB database and sends it directly via Telegram DM."""
-    import json
-    import gzip
-    from datetime import datetime
-    from bot.database import db
-    from bot.modules.static import get_human_size
+    if _backup_lock.locked():
+        return await msg.reply('A backup or restore is already running.', quote=True)
+    async with _backup_lock:
+        status = await msg.reply('📦 Exporting GateStream records and access settings…', quote=True)
+        try:
+            with TemporaryDirectory(prefix='gatestream-backup-') as directory:
+                stamp = datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')
+                path = Path(directory) / f'GateStream_Backup_{stamp}.json.gz'
+                counts = await export_backup(db.db, path)
+                await client.send_document(
+                    chat_id=msg.chat.id, document=str(path), file_name=path.name,
+                    caption=f'GateStream backup · {sum(counts.values()):,} records',
+                )
+        except BackupError as error:
+            return await status.edit_text(str(error))
+        except Exception as error:
+            logger.warning('GateStream backup failed (%s).', type(error).__name__)
+            return await status.edit_text('Could not create or send the backup. Check /log and try again.')
+        await status.edit_text('✅ Backup sent.')
 
-    status = await msg.reply("📦 **Generating database backup...**\nReading collections...", quote=True)
-
-    try:
-        backup_data = {
-            "meta": {
-                "generated_at": datetime.utcnow().isoformat() + "Z",
-                "version": "1.0",
-                "database_name": db.db.name if db.db is not None else "OmniArchiver"
-            },
-            "collections": {}
-        }
-
-        total_records = 0
-        summary_lines = []
-
-        for name, col in (
-            ("movies", db.movies),
-            ("anime", db.anime),
-            ("webseries", db.webseries),
-            ("direct_files", db.direct_files),
-        ):
-            if col is not None:
-                docs = []
-                async for doc in col.find():
-                    doc_copy = {}
-                    for k, v in doc.items():
-                        if isinstance(v, datetime):
-                            doc_copy[k] = v.isoformat()
-                        else:
-                            doc_copy[k] = v
-                    docs.append(doc_copy)
-
-                backup_data["collections"][name] = docs
-                count = len(docs)
-                total_records += count
-                summary_lines.append(f"• **{name.capitalize()}**: `{count}` documents")
-
-        # Serialize to JSON and compress with gzip
-        json_str = json.dumps(backup_data, ensure_ascii=False, indent=2)
-        json_bytes = json_str.encode('utf-8')
-        raw_size = get_human_size(len(json_bytes))
-
-        gz_buf = io.BytesIO()
-        with gzip.GzipFile(fileobj=gz_buf, mode='wb', compresslevel=9) as gz_file:
-            gz_file.write(json_bytes)
-        gz_buf.seek(0)
-        gz_size = get_human_size(len(gz_buf.getvalue()))
-
-        timestamp_str = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
-        file_name = f"GateStream_Backup_{timestamp_str}.json.gz"
-        gz_buf.name = file_name
-
-        caption = (
-            f"📦 **GateStream Database Backup**\n"
-            f"━━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"📅 **Date:** `{datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC')}`\n"
-            f"📊 **Total Records:** `{total_records}`\n"
-            + "\n".join(summary_lines) + "\n"
-            f"━━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"💾 **File Size:** `{gz_size}` *(uncompressed: {raw_size})*\n"
-            f"🔒 Keep this backup safe in your Telegram Saved Messages!"
-        )
-
-        await status.delete()
-        await client.send_document(
-            chat_id=msg.chat.id,
-            document=gz_buf,
-            file_name=file_name,
-            caption=caption
-        )
-    except Exception as e:
-        await status.edit_text(f"❌ **Failed to create database backup:** `{e}`")
 
 @Client.on_message(filters.command(['restore', 'db_restore', 'import_db']) & filters.private)
 @verify_user
 @verify_admin
 async def restore_database_command(client, msg: Message):
-    """Restores the MongoDB database from a .json.gz or .json backup file sent as a reply."""
-    import json
-    import gzip
-    from datetime import datetime
-    from bot.database import db
-
-    if not msg.reply_to_message or not msg.reply_to_message.document:
+    document = getattr(msg.reply_to_message, 'document', None)
+    if not document or not (document.file_name or '').lower().endswith(('.json', '.gz')):
         return await msg.reply(
-            "📥 **Database Restore Usage:**\n\n"
-            "Reply to any backup file (`.json.gz` or `.json`) with `/restore` to import all records into MongoDB.\n\n"
-            "⚠️ *Warning: Existing records with the same `_id` will be updated with the backup version.*",
-            quote=True
+            'Reply to a GateStream .json or .json.gz backup with /restore. '
+            'Records with matching IDs will be updated.',
+            quote=True,
         )
+    if document.file_size and document.file_size > MAX_ARCHIVE:
+        return await msg.reply('The backup file exceeds 64 MiB.', quote=True)
+    if _backup_lock.locked():
+        return await msg.reply('A backup or restore is already running.', quote=True)
 
-    doc = msg.reply_to_message.document
-    f_name = doc.file_name or ""
-    if not (f_name.endswith('.json.gz') or f_name.endswith('.json') or f_name.endswith('.gz')):
-        return await msg.reply("❌ The replied file must be a `.json.gz` or `.json` database backup file!", quote=True)
+    async with _backup_lock:
+        status = await msg.reply('📥 Downloading and validating the entire backup…', quote=True)
+        try:
+            with TemporaryDirectory(prefix='gatestream-restore-') as directory:
+                path = Path(directory) / 'backup'
+                downloaded = await client.download_media(document, file_name=str(path))
+                if not downloaded:
+                    return await status.edit_text('Could not download the backup from Telegram.')
+                counts = await restore_backup(db.db, Path(downloaded))
+        except BackupError as error:
+            return await status.edit_text(str(error))
+        except Exception as error:
+            logger.warning('GateStream restore failed (%s).', type(error).__name__)
+            return await status.edit_text(
+                'Restore did not finish. Some batches may have been saved. '
+                'Check /log and retry with the same backup.',
+            )
 
-    status = await msg.reply("⏳ **Downloading and verifying backup file...**", quote=True)
-
-    try:
-        # Download document into memory
-        file_obj = await client.download_media(doc, in_memory=True)
-        raw_bytes = file_obj.getvalue() if hasattr(file_obj, 'getvalue') else bytes(file_obj)
-
-        await status.edit_text("⏳ **Decompressing and parsing backup data...**")
-
-        # Decompress if gzipped
-        if f_name.endswith('.gz') or raw_bytes[:2] == b'\x1f\x8b':
-            json_bytes = gzip.decompress(raw_bytes)
-        else:
-            json_bytes = raw_bytes
-
-        backup_data = json.loads(json_bytes.decode('utf-8'))
-        collections_data = backup_data.get("collections", {})
-
-        if not collections_data:
-            return await status.edit_text("❌ Invalid backup file: No collections found inside!")
-
-        await status.edit_text("⏳ **Restoring database records into MongoDB...**")
-
-        total_restored = 0
-        summary_lines = []
-
-        col_mapping = {
-            "movies": db.movies,
-            "anime": db.anime,
-            "webseries": db.webseries,
-            "direct_files": db.direct_files,
-        }
-
-        for name, col in col_mapping.items():
-            if col is not None and name in collections_data:
-                docs = collections_data[name]
-                restored_col_count = 0
-                for d in docs:
-                    # Restore ISO format dates back to datetime objects if needed
-                    for k, v in list(d.items()):
-                        if isinstance(v, str) and ('T' in v and (v.endswith('Z') or '+' in v)):
-                            try:
-                                d[k] = datetime.fromisoformat(v.replace('Z', '+00:00'))
-                            except Exception:
-                                pass
-
-                    doc_id = d.get('_id')
-                    if doc_id:
-                        await col.replace_one({'_id': doc_id}, d, upsert=True)
-                        restored_col_count += 1
-
-                total_restored += restored_col_count
-                summary_lines.append(f"• **{name.capitalize()}**: `{restored_col_count}` documents")
-
-        meta = backup_data.get("meta", {})
-        gen_time = meta.get("generated_at", "Unknown")
-
-        await status.edit_text(
-            f"✅ **Database Restore Complete!**\n\n"
-            f"📅 **Backup Created At:** `{gen_time}`\n"
-            f"📊 **Total Restored:** `{total_restored}` records\n"
-            + "\n".join(summary_lines) + "\n\n"
-            f"✨ All records have been safely synced to MongoDB!"
-        )
-
-    except Exception as e:
-        await status.edit_text(f"❌ **Failed to restore backup:** `{e}`")
-
-
+        details = '\n'.join(f'• {name}: {count:,}' for name, count in counts.items())
+        await status.edit_text(f'✅ Restored {sum(counts.values()):,} records.\n{details}')
 
 
 @Client.on_message(filters.command(['set_title', 'rename', 'name']) & filters.private)
