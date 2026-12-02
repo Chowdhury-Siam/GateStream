@@ -6,11 +6,7 @@ import time
 
 import psutil
 from hydrogram.enums import ParseMode
-from hydrogram.errors import (
-    ChannelPrivate, ChatWriteForbidden, FloodWait, MessageAuthorRequired,
-    MessageEditTimeExpired, MessageIdInvalid, MessageNotModified, MsgIdInvalid,
-    RPCError,
-)
+from hydrogram.errors import FloodWait, MessageNotModified, RPCError
 from pymongo.errors import PyMongoError
 
 from bot import version
@@ -23,11 +19,22 @@ from bot.modules.static import get_human_size
 logger = logging.getLogger('bot')
 REFRESH_SECONDS = 5
 METRICS_SECONDS = 30
-MISSING_MESSAGE = (MessageIdInvalid, MsgIdInvalid)
-EDIT_GONE = (*MISSING_MESSAGE, ChannelPrivate, ChatWriteForbidden,
-             MessageAuthorRequired, MessageEditTimeExpired)
+# Use Telegram's error IDs because Hydrogram has multiple classes for some IDs.
+UNREACHABLE_MESSAGE = {
+    'MESSAGE_ID_INVALID', 'MSG_ID_INVALID', 'PEER_ID_INVALID',
+    'CHANNEL_INVALID', 'CHANNEL_PRIVATE', 'CHAT_ID_INVALID', 'CHAT_FORBIDDEN',
+    'INPUT_USER_DEACTIVATED', 'USER_BANNED_IN_CHANNEL', 'USER_NOT_PARTICIPANT',
+    'USER_IS_BLOCKED',
+}
+DELETE_DENIED = {'MESSAGE_DELETE_FORBIDDEN', 'CHAT_ADMIN_REQUIRED', 'CHAT_WRITE_FORBIDDEN'}
+EDIT_DENIED = {
+    'MESSAGE_AUTHOR_REQUIRED', 'MESSAGE_EDIT_TIME_EXPIRED',
+    'CHAT_WRITE_FORBIDDEN', 'CHAT_ADMIN_REQUIRED',
+}
+UNEDITABLE_MESSAGE = UNREACHABLE_MESSAGE | EDIT_DENIED
 STORE_ERRORS = (PyMongoError, OSError, RuntimeError, TimeoutError)
 TELEGRAM_ERRORS = (RPCError, OSError, TimeoutError)
+RETIRED_TEXT = 'GateStream · Stats dashboard closed'
 
 
 def _uptime(seconds):
@@ -75,7 +82,7 @@ def _render(uploads, host):
         f'<b>{snapshot["active_media_links"]:,}</b> active links · <b>{media["active"]:,}</b> connections\n'
         f'<b>{get_human_size(media["bytes"])}</b> sent · <b>{media["single_downloads"]:,}</b> completed</blockquote>\n\n'
         f'<blockquote><b>🤖 Telegram</b>  ·  {status} <b>{connected}/{total}</b> online\n'
-        f'<code>{meter}</code>  ·  Uptime <b>{_uptime(snapshot["uptime_seconds"])}</b>\n'
+        f'{meter}  ·  Uptime <b>{_uptime(snapshot["uptime_seconds"])}</b>\n'
         f'{heartbeat}</blockquote>\n\n'
         f'<blockquote><b>💾 Host &amp; storage</b>\n{host}\n'
         f'{upload_count} · {storage}</blockquote>'
@@ -98,7 +105,13 @@ class LiveStats:
         collection, key = self._settings(client)
         async with asyncio.timeout(4):
             saved = await collection.find_one(key, {'chat_id': 1, 'message_id': 1})
-        return (saved['chat_id'], saved['message_id']) if saved else None
+        if not saved:
+            return None
+        chat_id, message_id = saved.get('chat_id'), saved.get('message_id')
+        if type(chat_id) is int and chat_id and type(message_id) is int and message_id > 0:
+            return chat_id, message_id
+        logger.warning('Ignoring an invalid saved live stats location.')
+        return None
 
     async def _save(self, client, location):
         try:
@@ -124,21 +137,48 @@ class LiveStats:
             if self.current:
                 self.task = lifecycle.spawn(self._refresh(client, self.current))
 
+    @staticmethod
+    async def _retire(client, location):
+        try:
+            async with asyncio.timeout(8):
+                await client.delete_messages(*location)
+            return
+        except RPCError as error:
+            if error.ID in UNREACHABLE_MESSAGE:
+                return
+            if error.ID not in DELETE_DENIED:
+                raise
+
+        # An old dashboard may still support edits after deletion is denied.
+        try:
+            async with asyncio.timeout(8):
+                await client.edit_message_text(*location, RETIRED_TEXT, parse_mode=ParseMode.DISABLED)
+        except RPCError as error:
+            if not isinstance(error, MessageNotModified) and error.ID not in UNEDITABLE_MESSAGE:
+                raise
+            if error.ID in EDIT_DENIED:
+                logger.info('Telegram could not remove or close the old stats message (%s).', error.ID)
+
+    async def _forget(self, client, location):
+        try:
+            collection, key = self._settings(client)
+            async with asyncio.timeout(4):
+                await collection.delete_one({**key, 'chat_id': location[0], 'message_id': location[1]})
+        except STORE_ERRORS as error:
+            logger.warning('Could not clear the old live stats location (%s).', type(error).__name__)
+
     async def show(self, client, request):
         async with self.lock:
-            # Keep the current dashboard running until Telegram confirms removal.
             try:
                 previous = self.current or await self._load(client)
                 if previous:
-                    try:
-                        async with asyncio.timeout(8):
-                            await client.delete_messages(*previous)
-                    except MISSING_MESSAGE:
-                        pass
+                    await self._retire(client, previous)
             except STORE_ERRORS + (RPCError,) as error:
-                logger.warning('Could not replace the live stats message (%s).', type(error).__name__)
-                await request.reply('Could not replace the previous stats dashboard. Try /stats again.',
-                                    quote=True, parse_mode=ParseMode.DISABLED)
+                logger.warning('Could not replace the live stats message (%s).', getattr(error, 'ID', type(error).__name__))
+                notice = 'Could not replace the previous stats dashboard. Try /stats again shortly.'
+                if isinstance(error, FloodWait):
+                    notice = f'Telegram is limiting dashboard changes. Try /stats again in {error.value}s.'
+                await request.reply(notice, quote=True, parse_mode=ParseMode.DISABLED)
                 return
 
             if self.task:
@@ -146,6 +186,8 @@ class LiveStats:
                 await asyncio.gather(self.task, return_exceptions=True)
                 self.task = None
             self.current = None
+            if previous:
+                await self._forget(client, previous)
             metrics = await self._metrics()
             text = _render(*metrics)
             message = await request.reply(text, quote=False, parse_mode=ParseMode.HTML, disable_notification=True)
@@ -172,22 +214,24 @@ class LiveStats:
                 next_sample = now + METRICS_SECONDS
                 metrics = await self._metrics()
                 if not saved:
-                    saved = await self._save(client, location)
+                    async with self.lock:
+                        saved = await self._save(client, location)
 
             text = _render(*metrics)
             delay = REFRESH_SECONDS
             if text != previous_text:
                 try:
-                    async with asyncio.timeout(8):
-                        await client.edit_message_text(*location, text, parse_mode=ParseMode.HTML)
+                    async with self.lock:
+                        async with asyncio.timeout(8):
+                            await client.edit_message_text(*location, text, parse_mode=ParseMode.HTML)
                     previous_text = text
                 except MessageNotModified:
                     previous_text = text
-                except EDIT_GONE:
-                    return
                 except FloodWait as error:
                     delay = max(delay, error.value)
                 except TELEGRAM_ERRORS as error:
+                    if isinstance(error, RPCError) and error.ID in UNEDITABLE_MESSAGE:
+                        return
                     logger.debug('Could not refresh the stats dashboard (%s).', type(error).__name__)
                     delay = METRICS_SECONDS
             await asyncio.sleep(delay)
